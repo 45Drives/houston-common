@@ -20,6 +20,7 @@ import {
   Dataset,
   Snapshot
 } from "@/index";
+import { resolveVDevDevicePath } from "./devicePath";
 
 /**
  * Validate a ZFS name (pool, dataset, or snapshot).
@@ -92,15 +93,11 @@ export class ZFSManager implements IZFSManager {
     }
 
     // Filter out invalid paths and replace NVMe vdev_path with sd_path
-    const validDisks = vdev.disks
-      .map((disk) => (disk.path && disk.path !== "N/A") ? disk.path : (disk.sd_path ?? ""))
-      .filter((path): path is string => path !== "N/A" && path !== ""); // Type assertion to remove undefined values
-    if (validDisks.length === 0) {
+    if (vdev.disks.length === 0) {
       throw new ValueError(`VDev of type ${vdev.type} has no valid disks!`);
     }
 
-    // args.push(...vdev.disks.map((disk) => disk.path));
-    args.push(...validDisks);
+    args.push(...vdev.disks.map(resolveVDevDevicePath));
 
     return args;
   }

@@ -11,7 +11,7 @@
             "recordsize": 131072,
             "sectorsize": 12,
             "dedup": "off",
-            "forceCreate": true,
+            "forceCreate": false,
             "refreservationPercent": 10
         },
         "dataset": {

@@ -10,7 +10,6 @@ import {
   CommandOptions,
   ValueError,
   Scheduler,
-  ZFSReplicationTaskTemplate,
   SambaShareConfig,
   LocalUser
 } from "@/index";
@@ -20,6 +19,7 @@ import {
   promoteEasySetupRunLogging,
   flushConsoleFileLogger,
 } from "./logConfig";
+import { DISABLE_ROOT_SSH_SCRIPT, getOsFamily } from "./rootSsh";
 import { ZFSManager } from "@/index";
 import { smbconf, zfsconf } from "@/defaultconfigs";
 import { okAsync } from "neverthrow";
@@ -27,7 +27,10 @@ import {
   AutomatedSnapshotTaskTemplate,
   ScrubTaskTemplate,
   generateAllDefaultConfigs,
+  scopeDefaultTaskNames,
 } from "@/scheduler";
+import { resolveVDevDevicePath } from "../zfs/devicePath";
+import { isSafePoolName, isSharePathWithinPool } from "./safePaths";
 
 // List of required Samba ports
 const sambaPorts = [
@@ -42,9 +45,6 @@ const sambaPorts = [
 
 const decode = (buf: Uint8Array) => new TextDecoder().decode(buf);
 
-/** Only paths matching this are ever passed to the destructive wipe script. */
-const DEVICE_PATH_REGEX = /^\/dev\/[A-Za-z0-9._\/-]+$/;
-
 /** How many drives are erased concurrently in "full" mode. */
 const FULL_WIPE_CONCURRENCY = 8;
 
@@ -53,13 +53,17 @@ const FULL_WIPE_CONCURRENCY = 8;
  * system disk?" identically. Emits nothing on its own.
  */
 const systemDiskProbe = `
+set -euo pipefail
+
 # Canonical whole-disk node for a path that may be a symlink, a partition, or a disk.
 canon() {
-  p=$(readlink -f "$1" 2>/dev/null) || return 0
-  [ -b "$p" ] || return 0
-  if [ "$(lsblk -ndo TYPE "$p" 2>/dev/null)" = "part" ]; then
-    parent=$(lsblk -ndo PKNAME "$p" 2>/dev/null)
-    [ -n "$parent" ] && p="/dev/$parent"
+  p=$(readlink -f -- "$1") || return 1
+  [ -b "$p" ] || return 1
+  type=$(lsblk -ndo TYPE -- "$p")
+  if [ "$type" = "part" ]; then
+    parent=$(lsblk -ndo PKNAME -- "$p")
+    [ -n "$parent" ] || return 1
+    p="/dev/$parent"
   fi
   printf '%s\\n' "$p"
 }
@@ -67,35 +71,84 @@ canon() {
 # Every whole disk underneath a device, walking down through md/LVM/LUKS stacks
 # so both halves of a mirrored boot device are reported, not just the array node.
 holders() {
-  lsblk -nrso NAME,TYPE "$1" 2>/dev/null | awk '$2=="disk"{print "/dev/" $1}'
+  lsblk -nrso NAME,TYPE -- "$1" | awk '$2=="disk"{print "/dev/" $1}'
+}
+
+# Resolve every disk backing a mount; inability to identify one is a hard failure.
+mount_disks() {
+  mp="$1"
+  src=$(findmnt -nvo SOURCE --target "$mp")
+  [ -n "$src" ] || { echo "No source found for mount $mp" >&2; return 1; }
+  src=$(printf '%s' "$src" | sed 's/\\[.*$//')
+  case "$src" in
+    UUID=*|LABEL=*)
+      src=$(findfs "$src") || { echo "Cannot resolve source for $mp: $src" >&2; return 1; }
+      ;;
+  esac
+  case "$src" in
+    /dev/*)
+      disks=$(holders "$src") || { echo "Cannot resolve backing disks for $mp: $src" >&2; return 1; }
+      [ -n "$disks" ] || { echo "No backing disks found for $mp: $src" >&2; return 1; }
+      printf '%s\\n' "$disks"
+      ;;
+    *)
+      pool=\${src%%/*}
+      case "$src" in
+        tmpfs|devtmpfs|proc|sysfs|cgroup|cgroup2)
+          [ "$mp" != "/" ] || { echo "Root filesystem is not backed by a block device" >&2; return 1; }
+          return 0
+          ;;
+      esac
+      case "$pool" in ""|*[!A-Za-z0-9_.:-]*)
+        echo "Cannot identify backing storage for $mp: $src" >&2
+        return 1
+        ;;
+      esac
+      vdevs=$(zpool list -vHPL "$pool") || { echo "Cannot inspect root pool $pool" >&2; return 1; }
+      leaves=$(printf '%s\\n' "$vdevs" | awk '$1 ~ /^\\/dev\\//{print $1}')
+      [ -n "$leaves" ] || { echo "No block vdevs found for root pool $pool" >&2; return 1; }
+      for leaf in $leaves; do
+        disks=$(holders "$leaf") || { echo "Cannot resolve root-pool vdev $leaf" >&2; return 1; }
+        [ -n "$disks" ] || { echo "No backing disk found for root-pool vdev $leaf" >&2; return 1; }
+        printf '%s\\n' "$disks"
+      done
+      ;;
+  esac
 }
 
 # Disks the running OS depends on, as "<device><TAB><reason>".
 system_disks() {
   for mp in / /boot /boot/efi /usr /etc /var; do
-    src=$(findmnt -nvo SOURCE --target "$mp" 2>/dev/null | head -n1)
-    [ -n "$src" ] || continue
-    case "$src" in
-      /dev/*)
-        for d in $(holders "$src"); do printf '%s\\t%s\\n' "$d" "holds $mp"; done
-        ;;
-      *)
-        # ZFS root: SOURCE is a dataset, so expand the pool to its leaf vdevs.
-        pool=\${src%%/*}
-        case "$pool" in ""|*[!A-Za-z0-9_.:-]*) continue ;; esac
-        for leaf in $(zpool list -vHPL "$pool" 2>/dev/null | awk '$1 ~ /^\\/dev\\//{print $1}'); do
-          for d in $(holders "$leaf"); do
-            printf '%s\\t%s\\n' "$d" "is a member of root pool '$pool' holding $mp"
-          done
-        done
-        ;;
-    esac
+    disks=$(mount_disks "$mp") || return 1
+    for d in $disks; do printf '%s\\t%s\\n' "$d" "holds $mp"; done
   done
   if [ -r /proc/swaps ]; then
-    for s in $(awk 'NR>1 && $1 ~ /^\\/dev\\//{print $1}' /proc/swaps); do
-      for d in $(holders "$s"); do printf '%s\\t%s\\n' "$d" "holds active swap"; done
+    swaps=$(awk 'NR>1 && $1 ~ /^\\/dev\\//{print $1}' /proc/swaps)
+    for s in $swaps; do
+      disks=$(holders "$s") || { echo "Cannot resolve active swap device $s" >&2; return 1; }
+      [ -n "$disks" ] || { echo "No backing disk found for active swap device $s" >&2; return 1; }
+      for d in $disks; do printf '%s\\t%s\\n' "$d" "holds active swap"; done
     done
   fi
+}
+
+pool_disks() {
+  pools=$(zpool list -H -o name 2>&1) || {
+    case "$pools" in
+      *"no pools available"*) return 0 ;;
+      *) echo "Cannot enumerate imported ZFS pools: $pools" >&2; return 1 ;;
+    esac
+  }
+  case "$pools" in *"no pools available"*) return 0 ;; esac
+  for pool in $pools; do
+    vdevs=$(zpool list -vHPL "$pool") || { echo "Cannot inspect imported pool $pool" >&2; return 1; }
+    leaves=$(printf '%s\\n' "$vdevs" | awk '$1 ~ /^\\/dev\\//{print $1}')
+    for leaf in $leaves; do
+      disks=$(holders "$leaf") || { echo "Cannot resolve pool vdev $leaf" >&2; return 1; }
+      [ -n "$disks" ] || { echo "No backing disk found for pool vdev $leaf" >&2; return 1; }
+      for d in $disks; do printf '%s\\t%s\\n' "$d" "belongs to imported ZFS pool '$pool'"; done
+    done
+  done
 }
 `;
 
@@ -104,30 +157,40 @@ system_disks() {
  * Prints one \`<severity><TAB><path><TAB><reason>\` line per problem drive and nothing for clean ones.
  */
 const systemDiskGuardScript = `
-set -u
 ${systemDiskProbe}
-protected=$(system_disks)
+protected="$(system_disks)"
+pool_protected="$(pool_disks)"
+protected="$protected
+$pool_protected"
 
 for arg in "$@"; do
-  dev=$(canon "$arg")
-  if [ -z "$dev" ]; then
+  if ! dev=$(canon "$arg"); then
     printf 'missing\\t%s\\t%s\\n' "$arg" "does not resolve to a block device"
     continue
   fi
 
-  reason=$(printf '%s\\n' "$protected" | awk -F'\\t' -v d="$dev" '$1==d{print $2; exit}')
-  if [ -n "$reason" ]; then
-    printf 'system\\t%s\\t%s (resolves to %s)\\n' "$arg" "$reason" "$dev"
+  selected_disks=$(holders "$dev")
+  if [ -z "$selected_disks" ]; then
+    printf 'missing\\t%s\\t%s\\n' "$arg" "no physical backing disk could be resolved"
+    continue
+  fi
+  protected_reason=""
+  for selected_disk in $selected_disks; do
+    protected_reason=$(printf '%s\\n' "$protected" | awk -F'\\t' -v d="$selected_disk" '$1==d{print $2; exit}')
+    if [ -n "$protected_reason" ]; then break; fi
+  done
+  if [ -n "$protected_reason" ]; then
+    printf 'protected\\t%s\\t%s (resolves to %s)\\n' "$arg" "$protected_reason" "$dev"
     continue
   fi
 
-  parttypes=$(lsblk -nro PARTTYPE "$dev" 2>/dev/null | tr 'A-Z' 'a-z')
+  parttypes=$(lsblk -nro PARTTYPE -- "$dev" | tr 'A-Z' 'a-z')
   case "$parttypes" in
     *c12a7328-f81f-11d2-ba4b-00a0c93ec93b*)
-      printf 'boot\\t%s\\t%s\\n' "$arg" "carries an EFI System Partition ($dev)"
+      printf 'protected\\t%s\\t%s\\n' "$arg" "carries an EFI System Partition ($dev)"
       ;;
     *21686148-6449-6e6f-744e-656564454649*)
-      printf 'boot\\t%s\\t%s\\n' "$arg" "carries a BIOS boot partition ($dev)"
+      printf 'protected\\t%s\\t%s\\n' "$arg" "carries a BIOS boot partition ($dev)"
       ;;
   esac
 done
@@ -135,68 +198,239 @@ done
 
 /** Run as `bash -c <script> wipe-drive <devicePath> <quick|full>` so neither argument is interpolated into shell text. */
 const wipeDriveScript = `
-set -u
 ${systemDiskProbe}
 disk="$1"
 mode="$2"
 method=""
 
-if [ ! -b "$disk" ]; then
-  echo "skipped (not a block device): $disk"
-  exit 0
-fi
-
 # Re-checked here rather than trusting the caller: a full erase runs for hours,
 # so the disk behind this path may not be the one that passed the earlier guard.
-canonical=$(canon "$disk")
-guard=$(system_disks | awk -F'\\t' -v d="$canonical" '$1==d{print $2; exit}')
-if [ -n "$guard" ]; then
-  echo "REFUSED: $disk resolves to $canonical which $guard" >&2
+canonical=$(canon "$disk") || { echo "REFUSED: not a block device: $disk" >&2; exit 3; }
+selected_disks=$(holders "$canonical")
+[ -n "$selected_disks" ] || { echo "REFUSED: no physical backing disk could be resolved: $disk" >&2; exit 3; }
+system_protected="$(system_disks)"
+pool_protected="$(pool_disks)"
+guard=""
+pool_guard=""
+for selected_disk in $selected_disks; do
+  guard=$(printf '%s\\n' "$system_protected" | awk -F'\\t' -v d="$selected_disk" '$1==d && ($2=="holds" || ($2=="active" && $3=="swap")){print $0; exit}')
+  pool_guard=$(printf '%s\\n' "$pool_protected" | awk -F'\\t' -v d="$selected_disk" '$1==d{print $0; exit}')
+  if [ -n "$guard" ] || [ -n "$pool_guard" ]; then break; fi
+done
+if [ -n "$guard" ] || [ -n "$pool_guard" ]; then
+  echo "REFUSED: $disk resolves to protected $canonical (\${guard:-$pool_guard})" >&2
   exit 3
 fi
 
-# Metadata teardown, both modes: pool labels, RAID superblocks, filesystem magic, partition table.
-for dev in "$disk" "$disk"?*; do
-  [ -b "$dev" ] || continue
-  zpool labelclear -f "$dev" >/dev/null 2>&1 || true
-  wipefs -a -f "$dev" >/dev/null 2>&1 || true
-  mdadm --zero-superblock --force "$dev" >/dev/null 2>&1 || true
+# Clear detected signatures and partition-table metadata; any failure aborts setup.
+devices=$(lsblk -nrpo NAME -- "$canonical")
+for dev in $devices; do
+  [ -b "$dev" ] || { echo "REFUSED: discovered non-block device $dev" >&2; exit 3; }
+  wipefs -a -f -- "$dev"
 done
-sgdisk --zap-all "$disk" >/dev/null 2>&1 || true
+sgdisk --zap-all "$canonical" >/dev/null
 
 if [ "$mode" = "full" ]; then
-  case "$disk" in
+  case "$canonical" in
     *nvme*)
-      if nvme format "$disk" --ses=1 --force >/dev/null 2>&1; then method="nvme-format"; fi
+      if nvme format "$canonical" --ses=1 --force >/dev/null 2>&1; then method="nvme-format"; fi
       ;;
   esac
-  if [ -z "$method" ] && blkdiscard -f "$disk" >/dev/null 2>&1; then method="blkdiscard"; fi
-  if [ -z "$method" ] && blkdiscard "$disk" >/dev/null 2>&1; then method="blkdiscard"; fi
+  if [ -z "$method" ] && blkdiscard -f "$canonical" >/dev/null 2>&1; then method="blkdiscard"; fi
+  if [ -z "$method" ] && blkdiscard "$canonical" >/dev/null 2>&1; then method="blkdiscard"; fi
   if [ -z "$method" ]; then
     # oflag=direct is unsupported on some HBAs, so probe before committing to the long write
-    if dd if=/dev/zero of="$disk" bs=4M count=1 oflag=direct >/dev/null 2>&1; then
+    if dd if=/dev/zero of="$canonical" bs=4M count=1 oflag=direct status=none; then
       ddflags="oflag=direct"
     else
       ddflags=""
     fi
-    dd if=/dev/zero of="$disk" bs=64M $ddflags >/dev/null 2>&1 || true
+    dd if=/dev/zero of="$canonical" bs=64M $ddflags status=progress
     sync
     method="zero-overwrite"
   fi
-  sgdisk --zap-all "$disk" >/dev/null 2>&1 || true
-else
+  sgdisk --zap-all "$canonical" >/dev/null
+elif [ "$mode" = "quick" ]; then
   method="signatures-only"
-  dd if=/dev/zero of="$disk" bs=1M count=16 conv=fsync >/dev/null 2>&1 || true
-  sectors=$(blockdev --getsz "$disk" 2>/dev/null || echo 0)
-  case "$sectors" in ''|*[!0-9]*) sectors=0 ;; esac
+else
+  echo "Invalid wipe mode: $mode" >&2
+  exit 2
+fi
+
+if [ "$mode" = "quick" ]; then
+  sectors=$(blockdev --getsz "$canonical")
   if [ "$sectors" -gt 32768 ]; then
-    dd if=/dev/zero of="$disk" bs=512 seek=$((sectors - 32768)) count=32768 conv=fsync >/dev/null 2>&1 || true
+    dd if=/dev/zero of="$canonical" bs=512 seek=$((sectors - 32768)) count=32768 conv=fsync status=none
   fi
 fi
 
-partprobe "$disk" >/dev/null 2>&1 || true
-udevadm settle >/dev/null 2>&1 || true
-echo "wiped ($mode/$method): $disk"
+partprobe "$canonical" >/dev/null 2>&1 || echo "WARNING: partprobe failed for $canonical" >&2
+udevadm settle >/dev/null 2>&1 || echo "WARNING: udevadm settle failed" >&2
+echo "wiped ($mode/$method): $canonical"
+`;
+
+const ENSURE_SHARE_DIRECTORY_SCRIPT = `
+import grp
+import os
+import re
+import stat
+import subprocess
+import sys
+
+pool, path = sys.argv[1:]
+if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]*", pool) or ".." in pool:
+    raise SystemExit("Invalid pool name")
+root = "/" + pool
+if not re.fullmatch(r"/[A-Za-z0-9/_-]+", path) or not path.startswith(root + "/"):
+    raise SystemExit("Share path is outside the configured pool")
+parts = path.split("/")[1:]
+if any(part in ("", ".", "..") for part in parts):
+    raise SystemExit("Share path is not canonical")
+
+def zfs_property(name):
+    result = subprocess.run(
+        ["zfs", "get", "-H", "-o", "value", name, pool],
+        check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+    )
+    return result.stdout.strip()
+
+if zfs_property("mountpoint") != root or zfs_property("mounted") != "yes":
+    raise SystemExit("Configured pool root is not mounted at its expected path")
+if not os.path.ismount(root):
+    raise SystemExit("Configured pool mountpoint is not an active filesystem mount")
+
+group_id = grp.getgrnam("smbusers").gr_gid
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+fd = os.open("/", flags)
+try:
+    for index, component in enumerate(parts):
+        try:
+            child = os.open(component, flags, dir_fd=fd)
+        except FileNotFoundError:
+            if index == 0:
+                raise
+            os.mkdir(component, 0o2770, dir_fd=fd)
+            child = os.open(component, flags, dir_fd=fd)
+            os.fchown(child, 0, group_id)
+            os.fchmod(child, 0o2770)
+        os.close(fd)
+        fd = child
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise NotADirectoryError(component)
+        current_path = "/" + "/".join(parts[:index + 1])
+        source = subprocess.run(
+            ["findmnt", "-n", "-o", "SOURCE", "--target", current_path],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+        ).stdout.strip().split("[", 1)[0]
+        if source != pool and not source.startswith(pool + "/"):
+            raise PermissionError("Share path crosses a filesystem outside the configured pool")
+
+    os.fchown(fd, 0, group_id)
+    os.fchmod(fd, 0o2770)
+finally:
+    os.close(fd)
+`;
+
+const INSTALL_SSH_KEY_SCRIPT = `
+import base64
+import fcntl
+import os
+import pwd
+import re
+import stat
+import sys
+
+login, key = sys.argv[1:]
+if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", login):
+    raise SystemExit("Invalid account name")
+parts = key.strip().split()
+allowed = {
+    "ssh-rsa",
+    "ssh-ed25519",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+}
+if len(parts) < 2 or parts[0] not in allowed or not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", parts[1]):
+    raise SystemExit("Unsupported or malformed OpenSSH public key")
+try:
+    blob = base64.b64decode(parts[1], validate=True)
+except ValueError as error:
+    raise SystemExit("Malformed OpenSSH public key data") from error
+type_bytes = parts[0].encode("ascii")
+if len(blob) < 4 + len(type_bytes) or int.from_bytes(blob[:4], "big") != len(type_bytes) or blob[4:4 + len(type_bytes)] != type_bytes:
+    raise SystemExit("Public key type does not match its key data")
+key_line = " ".join(parts) + "\\n"
+account = pwd.getpwnam(login)
+if account.pw_uid < 1000 or account.pw_uid == 65534 or not account.pw_dir.startswith("/"):
+    raise SystemExit("Refusing to install a key for a system account")
+
+directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+def open_directory(path):
+    fd = os.open("/", directory_flags)
+    try:
+        for component in path.split("/")[1:]:
+            if not component or component in (".", ".."):
+                raise ValueError("Non-canonical home path")
+            child = os.open(component, directory_flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+home_fd = open_directory(account.pw_dir)
+try:
+    home_info = os.fstat(home_fd)
+    if not stat.S_ISDIR(home_info.st_mode) or home_info.st_uid != account.pw_uid or home_info.st_mode & 0o022:
+        raise PermissionError("Account home is not privately owned by the account")
+    try:
+        ssh_fd = os.open(".ssh", directory_flags, dir_fd=home_fd)
+    except FileNotFoundError:
+        os.mkdir(".ssh", 0o700, dir_fd=home_fd)
+        ssh_fd = os.open(".ssh", directory_flags, dir_fd=home_fd)
+        os.fchown(ssh_fd, account.pw_uid, account.pw_gid)
+        os.fchmod(ssh_fd, 0o700)
+    try:
+        ssh_info = os.fstat(ssh_fd)
+        if ssh_info.st_uid != account.pw_uid or ssh_info.st_mode & 0o077:
+            raise PermissionError("SSH directory ownership or permissions are unsafe")
+        flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+        key_fd = os.open("authorized_keys", flags, 0o600, dir_fd=ssh_fd)
+        try:
+            fcntl.flock(key_fd, fcntl.LOCK_EX)
+            info = os.fstat(key_fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != account.pw_uid or info.st_nlink != 1:
+                raise PermissionError("authorized_keys is not a private regular file owned by the account")
+            os.fchmod(key_fd, 0o600)
+            if info.st_size > 16 * 1024 * 1024:
+                raise ValueError("authorized_keys is unexpectedly large")
+            os.lseek(key_fd, 0, os.SEEK_SET)
+            chunks = []
+            remaining = info.st_size
+            while remaining:
+                chunk = os.read(key_fd, min(remaining, 65536))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            existing_content = b"".join(chunks).decode("utf-8", "replace")
+            existing = existing_content.splitlines()
+            if key_line.rstrip("\\n") not in existing:
+                os.lseek(key_fd, 0, os.SEEK_END)
+                if existing_content and not existing_content.endswith("\\n"):
+                    os.write(key_fd, b"\\n")
+                os.write(key_fd, key_line.encode("utf-8"))
+                os.fsync(key_fd)
+        finally:
+            os.close(key_fd)
+    finally:
+        os.close(ssh_fd)
+finally:
+    os.close(home_fd)
 `;
 
 export interface EasySetupProgress {
@@ -251,6 +485,93 @@ export class EasySetupConfigurator {
     return (currentHostname ?? "").trim();
   }
 
+  private validateStorageConfiguration(config: EasySetupConfig): void {
+    const storage = config.zfsConfigs?.[0];
+    if (!storage || !isSafePoolName(storage.pool.name)) {
+      throw new ValueError("A valid ZFS pool name and configuration are required.");
+    }
+
+    const shares = config.sambaConfig?.shares ?? [];
+    if (shares.length === 0 || !shares[0]) {
+      throw new ValueError("At least one Samba share must be configured.");
+    }
+    const primaryFolder = config.folderName || shares[0].name || "backup";
+    config.folderName = primaryFolder;
+    const shareNamePattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/;
+    const seenShareNames = new Set<string>();
+    const seenSharePaths = new Set<string>();
+    for (let index = 0; index < shares.length; index++) {
+      const share = shares[index];
+      if (!share) continue;
+      const name = index === 0 ? primaryFolder : share.name || `share${index}`;
+      const path = index === 0
+        ? `/${storage.pool.name}/${primaryFolder}`
+        : share.path || `/${storage.pool.name}/${name}`;
+      if (!shareNamePattern.test(name)) {
+        throw new ValueError(`Invalid Samba share name: ${name}`);
+      }
+      if (seenShareNames.has(name.toLowerCase())) {
+        throw new ValueError(`Duplicate Samba share name: ${name}`);
+      }
+      if (!isSharePathWithinPool(storage.pool.name, path)) {
+        throw new ValueError(`Samba share path must be a canonical path inside /${storage.pool.name}: ${path}`);
+      }
+      if (seenSharePaths.has(path)) {
+        throw new ValueError(`Multiple Samba shares cannot use the same path: ${path}`);
+      }
+      seenShareNames.add(name.toLowerCase());
+      seenSharePaths.add(path);
+    }
+
+    if (!config.smbUser || !/^[a-z_][a-z0-9_-]{0,31}$/.test(config.smbUser.trim())) {
+      throw new ValueError("A valid Samba account name is required.");
+    }
+    config.smbUser = config.smbUser.trim();
+    if (!config.smbPass || /[\r\n\0]/.test(config.smbPass)) {
+      throw new ValueError("A Samba password without line breaks or NUL characters is required.");
+    }
+    if (config.serverConfig?.changeRootPassword &&
+        (!config.serverConfig.newRootPass || /[\r\n\0]/.test(config.serverConfig.newRootPass))) {
+      throw new ValueError("A root password without line breaks or NUL characters is required.");
+    }
+
+    const accountNamePattern = /^[a-z_][a-z0-9_-]{0,31}$/;
+    const publicKeyPattern = /^(ssh-rsa|ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)\s+[A-Za-z0-9+/]+={0,2}(?:\s+.*)?$/;
+    const adminLogin = config.serverConfig?.adminUser.trim();
+    const users = config.usersAndGroups?.users ?? [];
+    const usernames = new Set<string>();
+    for (const user of users) {
+      const username = user.username.trim();
+      if (!accountNamePattern.test(username) || usernames.has(username)) {
+        throw new ValueError(`Invalid or duplicate Linux username: ${user.username}`);
+      }
+      if (/[\r\n\0]/.test(user.password)) {
+        throw new ValueError(`Password for ${username} cannot contain line breaks or NUL characters.`);
+      }
+      if (user.sshKey?.trim() && !publicKeyPattern.test(user.sshKey.trim())) {
+        throw new ValueError(`Unsupported or malformed SSH public key for ${username}.`);
+      }
+      if (username !== adminLogin && (user.groups ?? []).some((group) => ["sudo", "wheel"].includes(group))) {
+        throw new ValueError(`Only the configured admin user may be added to sudo or wheel.`);
+      }
+      usernames.add(username);
+    }
+    usernames.add(config.smbUser);
+    for (const group of config.usersAndGroups?.groups ?? []) {
+      if (!accountNamePattern.test(group.name.trim())) {
+        throw new ValueError(`Invalid Linux group name: ${group.name}`);
+      }
+      if (["sudo", "wheel"].includes(group.name.trim())) {
+        throw new ValueError(`The built-in admin group '${group.name}' cannot be redefined.`);
+      }
+      for (const member of group.members ?? []) {
+        if (!usernames.has(member.trim())) {
+          throw new ValueError(`Group '${group.name}' references unknown user '${member}'.`);
+        }
+      }
+    }
+  }
+
   async applyConfig(
     config: EasySetupConfig,
     progressCallback: (progress: EasySetupProgress) => void
@@ -274,7 +595,7 @@ export class EasySetupConfigurator {
     this.zfsManager.onWarning = reportWarning;
 
 
-    // Start logging to /tmp immediately (works even if admin is denied)
+    // Keep the intended log path in memory until administrative access is verified.
     const run = startEasySetupRunLogging();
 
     try {
@@ -283,7 +604,7 @@ export class EasySetupConfigurator {
       try {
         await this.ensureAdminSession();
         // Now that admin is available, switch logs to /var/log/45drives/...
-        await promoteEasySetupRunLogging(run.varPath, run.tmpPath);
+        await promoteEasySetupRunLogging(run.varPath);
       } catch (err) {
         progressCallback({
           message: "This setup requires administrative privileges. Please reconnect with a root or sudo-capable account.",
@@ -297,6 +618,7 @@ export class EasySetupConfigurator {
       }
 
       // Fail before the first destructive step if the OS lives on a selected drive.
+      this.validateStorageConfiguration(config);
       await this.assertNoSystemDisks(config, "pre-flight");
 
       await this.checkRootDirectoryOwnership();
@@ -304,12 +626,7 @@ export class EasySetupConfigurator {
       report("Configuring SSH Security and Root Access...");
       await this.applyServerConfig(config);
 
-      report("Clearing any existing ZFS and Samba data...");
-      if (config.skipClearExisting) {
-        console.log("[EasySetup] Skipping pool/share destruction (skipClearExisting=true)");
-      } else {
-        await this.deleteZFSPoolAndSMBShares(config);
-      }
+      report("Preserving existing pools, shares, and scheduled tasks...");
 
       if (config.wipeDrives) {
         report(
@@ -325,6 +642,7 @@ export class EasySetupConfigurator {
 
       report("Creating Users and Groups...");
       await this.applyUsersAndGroups(config);
+      await this.applyRootSshHardening(config);
 
       report("Configuring ZFS Storage with available drives...");
       await this.applyZFSConfig(config);
@@ -477,6 +795,21 @@ export class EasySetupConfigurator {
       snapshotPolicy: config.snapshotPolicy,
     });
 
+    taskConfig.tasks = scopeDefaultTaskNames(taskConfig.tasks, storageZfsConfig.pool.name);
+    await myScheduler.loadTaskInstances();
+    const existingNames = new Set(myScheduler.taskInstances.map((task) => task.name));
+    const tasksToCreate = taskConfig.tasks.filter((task) => !existingNames.has(task.name));
+    const conflicts = taskConfig.tasks
+      .filter((task) => existingNames.has(task.name))
+      .map((task) => task.name);
+    if (conflicts.length > 0) {
+      this.reportWarning?.(
+        `Existing scheduler tasks were preserved and not overwritten: ${conflicts.join(", ")}.`
+      );
+    }
+    if (tasksToCreate.length === 0) return;
+
+    taskConfig.tasks = tasksToCreate;
     const result = await myScheduler.importTasksFromConfig(JSON.stringify(taskConfig));
 
     if (result.errors.length > 0) {
@@ -551,166 +884,51 @@ export class EasySetupConfigurator {
   }
 
   private async getAdminGroupName(): Promise<"wheel" | "sudo"> {
-    const distro = await this.getLinuxDistro();
-    return distro === "ubuntu" ? "sudo" : "wheel";
+    const osRelease = await new File(server, "/etc/os-release").read();
+    const family = osRelease.isOk() ? getOsFamily(osRelease.value) : null;
+    return family === "debian" ? "sudo" : "wheel";
   }
 
   private normalizeAdminGroup(name: string, admin: string) {
     return (name === "wheel" || name === "sudo") ? admin : name;
   }
 
-  private async setGroupOwnedTree(path: string, group = "smbusers") {
-    // // Owner user = root (or a service account), group = smbusers
-    // await unwrap(server.execute(new Command(["chown", "-R", `root:${group}`, path], this.commandOptions), true));
-    // // rwx for user/group, rx for others; +setgid so children inherit group
-    // await unwrap(server.execute(new Command(["chmod", "-R", "2775", path], this.commandOptions), true));
-
-    // // Optional but helpful if ACLs are available; ignore errors if setfacl isn't present
-    // await server.execute(new Command(["setfacl", "-m", `g:${group}:rwx`, path], this.commandOptions));
-    // await server.execute(new Command(["setfacl", "-d", "-m", `g:${group}:rwx`, path], this.commandOptions)); // default ACL
-
-    await unwrap(server.execute(new Command(["chown", `root:${group}`, path], this.commandOptions), true));
-    // await unwrap(server.execute(new Command(["chmod", "2775", path], this.commandOptions), true));
-    await unwrap(server.execute(new Command(["chmod", "2770", path], this.commandOptions), true));
-    // defaults for future children
-    await server.execute(new Command(["setfacl", "-m", `g:${group}:rwx`, path], this.commandOptions));
-    await server.execute(new Command(["setfacl", "-d", "-m", `g:${group}:rwx`, path], this.commandOptions));
-
+  private async ensureShareDirectory(poolName: string, path: string) {
+    await unwrap(server.execute(
+      new Command(
+        ["/usr/bin/python3", "-I", "-c", ENSURE_SHARE_DIRECTORY_SCRIPT, poolName, path],
+        this.commandOptions
+      ),
+      true
+    ));
   }
-
-  private async listAllPools(): Promise<string[]> {
-    const cmd = new Command(
-      ["bash", "-lc", "zpool list -H -o name 2>/dev/null || true"],
-      { superuser: "try" }
-    );
-
-    const proc = await unwrap(server.execute(cmd, true));
-    return decode(proc.stdout)
-      .split(/\r?\n/)
-      .map(s => s.trim())
-      .filter(Boolean);
-  }
-
-  private async unmountAndRemovePoolByName(poolName: string) {
-    const poolPath = `/${poolName}`;
-
-    if (!(await this.poolExists(poolName))) {
-      console.log(`Skipping destruction. Pool '${poolName}' does not exist.`);
-      return;
-    }
-
-    console.log(`Unmounting and destroying ${poolName}...`);
-    await this.stopServicesUsingPool();
-
-    // Kill any processes using the pool mountpoint (lsof/fuser)
-    await this.killProcessesOnMount(poolPath);
-
-    await this.tryDestroyPoolWithRetries(poolName);
-
-    // Final sanity check: pool must be gone or we abort
-    if (await this.poolExists(poolName)) {
-      throw new Error(`Pool ${poolName} still exists after destroy attempts; aborting.`);
-    }
-
-    // Best-effort cleanup of the mountpoint
-    await server.execute(new Command(["rm", "-rf", poolPath], this.commandOptions), true);
-  }
-
-
-  /** A failed probe returns true so a transient error never deletes a working share. */
-  private async pathExists(path: string): Promise<boolean> {
-    if (!path.startsWith("/")) return true;
-    try {
-      const proc = await unwrap(
-        server.execute(new Command(["test", "-d", path], { superuser: "try" }), false)
-      );
-      return proc.succeeded();
-    } catch (err) {
-      console.warn(`[EasySetup] Could not probe share path ${path}:`, err);
-      return true;
-    }
-  }
-
-  private async deleteZFSPoolAndSMBShares(config: EasySetupConfig) {
-    if (!config.zfsConfigs) return;
-
-    const storageZfsConfig = config.zfsConfigs[0]!;
-    const storagePoolName = storageZfsConfig.pool.name;
-
-    // 1) Enumerate all existing pools
-    const allPools = await this.listAllPools();
-    console.log("Existing ZFS pools:", allPools);
-
-    // 2) Close/remove any Samba share whose path lives under ANY pool mountpoint
-    const allShares = await this.sambaManager.getShares().unwrapOr(undefined);
-    console.log("Existing Samba shares:", allShares);
-
-    if (allShares && allShares.length > 0) {
-      for (const share of allShares) {
-        // Match if path starts with /<poolName> for any current pool
-        const owningPool = allPools.find(p => share.path.startsWith(`/${p}`));
-
-        // Shares left over from a pool that was destroyed outside this wizard point at a
-        // path that no longer exists, and would otherwise survive every future setup run.
-        if (!owningPool) {
-          if (await this.pathExists(share.path)) continue;
-          console.log(`Removing orphaned share '${share.name}': ${share.path} no longer exists`);
-        }
-
-        try {
-          await unwrap(this.sambaManager.closeSambaShare(share.name));
-        } catch (e) {
-          console.warn(`Close share failed for ${share.name}:`, e);
-        }
-        try {
-          await unwrap(this.sambaManager.removeShare(share));
-        } catch (e) {
-          console.warn(`Remove share failed for ${share.name}:`, e);
-        }
-      }
-    }
-
-    // 3) Destroy all pools we found
-    for (const poolName of allPools) {
-
-      console.log(`Unmounting and destroying pool '${poolName}'...`);
-      await this.unmountAndRemovePoolByName(poolName);
-    }
-
-    if (allPools.includes(storagePoolName)) {
-      console.log(`Verified destruction of storage pool '${storagePoolName}'.`);
-    }
-  }
-
 
   /**
    * Every disk path that will be handed to `zpool create`, de-duplicated.
    */
   private collectConfiguredDiskPaths(config: EasySetupConfig): string[] {
     const zfsConfigs = config.zfsConfigs ?? [];
+    if (zfsConfigs.length === 0) {
+      throw new ValueError("No ZFS pool is configured; setup cannot continue.");
+    }
+
     const paths = new Set<string>();
     for (const zfsConfig of zfsConfigs) {
       for (const vdev of zfsConfig?.pool?.vdevs ?? []) {
         for (const disk of vdev.disks ?? []) {
-          // Same order ZFSManager.formatVDevArgv uses, so the wipe and the pool
-          // always target the identical device rather than an unstable /dev/sdX.
-          const path = [disk.path, disk.vdev_path, disk.sd_path, disk.phy_path].find(
-            (candidate) => candidate && candidate !== "N/A"
-          );
-          if (!path) continue;
-          if (!DEVICE_PATH_REGEX.test(path)) {
-            console.warn(`[EasySetup] Ignoring unexpected device path: ${path}`);
-            continue;
-          }
-          paths.add(path);
+          paths.add(resolveVDevDevicePath(disk));
         }
       }
+    }
+    if (paths.size === 0) {
+      throw new ValueError("No valid block devices are configured for the ZFS pool.");
     }
     return [...paths];
   }
 
   /**
-   * Refuse to touch any configured drive that backs the running OS.
+   * Refuse to touch any configured drive that backs the running OS, bootloader,
+   * or any imported pool.
    *
    * The wizard only lists bay-aliased drives, so on a normal install this never
    * fires. It exists so an unusual OS location fails loudly instead of silently
@@ -719,7 +937,6 @@ export class EasySetupConfigurator {
    */
   private async assertNoSystemDisks(config: EasySetupConfig, stage: string) {
     const diskPaths = this.collectConfiguredDiskPaths(config);
-    if (diskPaths.length === 0) return;
 
     let findings: string[];
     try {
@@ -740,16 +957,13 @@ export class EasySetupConfigurator {
     const blocked: string[] = [];
     for (const line of findings) {
       const [severity, path, reason] = line.split("\t");
-      if (!severity || !path || !reason) continue;
-      if (severity === "system") {
+      if (!severity || !path || !reason) {
+        throw new Error(`The drive safety check returned an invalid result during ${stage}. Aborting.`);
+      }
+      if (severity === "protected" || severity === "missing") {
         blocked.push(`${path} — ${reason}`);
-      } else if (severity === "boot") {
-        console.warn(
-          `[EasySetup] WARNING (${stage}): ${path} ${reason}, but nothing is mounted from it. ` +
-            `Treating it as a leftover from a previous OS install; it will be erased.`
-        );
       } else {
-        console.warn(`[EasySetup] WARNING (${stage}): ${path} ${reason}`);
+        throw new Error(`The drive safety check returned an unknown result during ${stage}. Aborting.`);
       }
     }
 
@@ -757,8 +971,8 @@ export class EasySetupConfigurator {
       const detail = blocked.map((entry) => `  • ${entry}`).join("\n");
       console.error(`[EasySetup] ABORT (${stage}): system disks are in the storage configuration:\n${detail}`);
       throw new Error(
-        `Refusing to continue: ${blocked.length} selected drive(s) are part of the running system, ` +
-          `and erasing them would destroy this installation.\n${detail}\n\n` +
+        `Refusing to continue: ${blocked.length} selected drive(s) are protected by the running system, ` +
+          `boot configuration, or an imported ZFS pool.\n${detail}\n\n` +
           `Remove these drives from the storage configuration and run setup again.`
       );
     }
@@ -769,17 +983,11 @@ export class EasySetupConfigurator {
    */
   private async wipeConfiguredDrives(config: EasySetupConfig) {
     const diskPaths = this.collectConfiguredDiskPaths(config);
-    if (diskPaths.length === 0) {
-      console.warn("[EasySetup] wipeDrives requested but no drives were resolved from the config");
-      return;
-    }
 
     await this.assertNoSystemDisks(config, "pre-wipe");
 
     const mode = config.wipeMode === "full" ? "full" : "quick";
     console.log(`[EasySetup] Wiping ${diskPaths.length} drive(s) in "${mode}" mode:`, diskPaths);
-    await this.stopServicesUsingPool();
-
     const wipeOne = async (diskPath: string) => {
       const startedAt = Date.now();
       try {
@@ -817,138 +1025,29 @@ export class EasySetupConfigurator {
     await Promise.all(workers);
   }
 
-  /**
-   * Stop services that may hold open files on pool mountpoints.
-   */
-  private async stopServicesUsingPool() {    const distro = await this.getLinuxDistro();
-    const sambaServices = (distro === "ubuntu") ? ["smbd", "nmbd"] : ["smb", "nmb"];
-    const allServices = ["houston-broadcaster", ...sambaServices];
-
-    for (const svc of allServices) {
-      // ignore if not present
-      await server.execute(new Command(["systemctl", "stop", svc], { superuser: "try" }), true);
-    }
-    // Brief delay to let file handles be released
-    await new Promise(r => setTimeout(r, 500));
-  }
-
-  /**
-   * Kill any processes with open files/cwd under the given mountpoint.
-   * Best-effort — fuser may not be installed on all distros.
-   */
-  private async killProcessesOnMount(mountPath: string) {
-    // Try fuser first (sends SIGKILL to all processes using the mount)
-    try {
-      await server.execute(
-        new Command(["fuser", "-km", mountPath], { superuser: "try" }), true
-      );
-      console.log(`fuser killed processes on ${mountPath}`);
-    } catch {
-      // fuser not installed or no processes found — that's fine
-    }
-    // Also try lsof-based kill as fallback
-    try {
-      await server.execute(
-        new Command(["bash", "-c", `lsof +D "${mountPath}" 2>/dev/null | awk 'NR>1{print $2}' | sort -u | xargs -r kill -9`], { superuser: "try" }), true
-      );
-    } catch {
-      // best effort
-    }
-    // Give processes a moment to die
-    await new Promise(r => setTimeout(r, 500));
-  }
-
   private async poolExists(poolName: string): Promise<boolean> {
-    // Run a command that never fails (even if there are no pools)
-    const cmd = new Command(
-      ["bash", "-lc", "zpool list -H -o name 2>/dev/null || true"],
-      { superuser: "try" }
-    );
-
-    // Quiet execution to avoid console noise; unwrap to get ExitedProcess
+    const cmd = new Command(["zpool", "list", "-H", "-o", "name"], this.commandOptions);
     const proc = await unwrap(server.execute(cmd, true));
     const names = decode(proc.stdout)
       .split(/\r?\n/)
       .map(s => s.trim())
       .filter(Boolean);
-
-    if (names.some(n => n === poolName)) return true;
-
-    // Tiny retry to smooth over import/export races
-    await new Promise(r => setTimeout(r, 200));
-
-    const proc2 = await unwrap(server.execute(cmd, true));
-    const names2 = decode(proc2.stdout)
-      .split(/\r?\n/)
-      .map(s => s.trim())
-      .filter(Boolean);
-
-    return names2.some(n => n === poolName);
+    return names.includes(poolName);
   }
 
-  private async logPoolUsers(poolName: string) {
-    const mountPath = `/${poolName}`;
 
-    // best-effort; ignore failures
-    const cmds = [
-      ["bash", "-lc", `echo '--- mount ---'; mount | grep " ${mountPath}" || true`],
-      ["bash", "-lc", `echo '--- lsof ---'; which lsof && lsof +D ${mountPath} || true`],
-      ["bash", "-lc", `echo '--- fuser ---'; which fuser && fuser -vm ${mountPath} || true`],
-    ];
-
-    for (const argv of cmds) {
-      try {
-        const proc = await unwrap(server.execute(new Command(argv, { superuser: "try" }), true));
-        console.log(new TextDecoder().decode(proc.stdout));
-      } catch { }
-    }
+  /** Runs after users are created so an admin account from this run can satisfy the lockout check. */
+  private async applyRootSshHardening(config: EasySetupConfig) {
+    if (config.serverConfig?.disableRootSSH !== true) return;
+    const proc = await unwrap(server.execute(
+      new Command(["/usr/bin/python3", "-I", "-c", DISABLE_ROOT_SSH_SCRIPT], this.commandOptions),
+      true
+    ));
+    console.log(`[EasySetup] ${decode(proc.stdout).trim()}`);
   }
-
-  private async tryDestroyPoolWithRetries(poolName: string, maxRetries = 3, delayMs = 2000) {
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
-      if (!(await this.poolExists(poolName))) {
-        console.log(`Pool ${poolName} already gone (before attempt ${attempt}).`);
-        return;
-      }
-      try {
-        await this.zfsManager.destroyPool(poolName, { force: true });
-        console.log(`Pool ${poolName} destroyed on attempt ${attempt}`);
-        return;
-      } catch (err) {
-        console.error(`Attempt ${attempt} failed to destroy pool:`, err);
-        if (attempt < maxRetries) {
-          // Kill any lingering processes and retry
-          await this.killProcessesOnMount(`/${poolName}`);
-          await new Promise((r) => setTimeout(r, delayMs));
-        } else {
-          await this.logPoolUsers(poolName);   // <- key addition
-          console.error(`Failed to destroy pool ${poolName} after ${maxRetries} attempts.`);
-          throw err;
-        }
-      }
-    }
-  }
-
 
   private async applyServerConfig(config: EasySetupConfig) {
     const serverCfg = config.serverConfig;
-
-    if (serverCfg?.disableRootSSH === true) {
-      // Replace existing line (commented or uncommented)
-      await unwrap(server.execute(
-        new Command([
-          "sed", "-i", "s/^#*PermitRootLogin.*/PermitRootLogin no/", "/etc/ssh/sshd_config"
-        ], this.commandOptions)
-      ));
-      // If no PermitRootLogin line existed at all, append one
-      await unwrap(server.execute(
-        new Command([
-          "bash", "-c",
-          "grep -q '^PermitRootLogin' /etc/ssh/sshd_config || echo 'PermitRootLogin no' >> /etc/ssh/sshd_config"
-        ], this.commandOptions)
-      ));
-      await unwrap(server.execute(new Command(["systemctl", "reload", "sshd"], this.commandOptions)));
-    }
 
     if (serverCfg?.setTimezone && serverCfg.timezone) {
       await unwrap(server.execute(new Command(["timedatectl", "set-timezone", serverCfg.timezone], this.commandOptions)));
@@ -959,6 +1058,9 @@ export class EasySetupConfigurator {
     }
 
     if (serverCfg?.changeRootPassword && serverCfg.newRootPass) {
+      if (/[\r\n\0]/.test(serverCfg.newRootPass)) {
+        throw new ValueError("Root password cannot contain line breaks or NUL characters.");
+      }
       const chpasswdProc = server.spawnProcess(
         new Command(["chpasswd"], this.commandOptions)
       );
@@ -971,7 +1073,12 @@ export class EasySetupConfigurator {
   private async ensureGroupsExist(groups: string[]) {
     for (const g of groups) {
       const exists = await server.getGroupByName(g);
-      if (exists.isErr()) await server.createGroup(g);
+      if (exists.isErr()) {
+        if (exists.error.name !== "ValueError" && !/group not found/i.test(exists.error.message)) {
+          throw exists.error;
+        }
+        await unwrap(server.createGroup(g));
+      }
     }
   }
 
@@ -999,7 +1106,8 @@ export class EasySetupConfigurator {
     }
 
     // ADD SMB USER BEFORE VALIDATION
-    if (config.smbUser && config.smbPass && !userGroupCfg.users.some(u => u.username === config.smbUser)) {
+    if (config.smbUser && config.smbPass &&
+        !userGroupCfg.users.some(u => u.username.trim() === config.smbUser)) {
       userGroupCfg.users.push({
         username: config.smbUser,
         password: config.smbPass,
@@ -1007,11 +1115,35 @@ export class EasySetupConfigurator {
       });
     }
 
+    const accountNamePattern = /^[a-z_][a-z0-9_-]{0,31}$/;
+    userGroupCfg.users = userGroupCfg.users.map((user) => {
+      const username = user.username.trim();
+      if (!accountNamePattern.test(username)) {
+        throw new ValueError(`Invalid Linux username: ${user.username}`);
+      }
+      if (/[\r\n\0]/.test(user.password)) {
+        throw new ValueError(`Password for ${username} cannot contain line breaks or NUL characters.`);
+      }
+      if (user.sshKey && /[\r\n\0]/.test(user.sshKey.trim())) {
+        throw new ValueError(`SSH key for ${username} must be a single line.`);
+      }
+      return { ...user, username };
+    });
+    for (const group of userGroupCfg.groups) {
+      if (!accountNamePattern.test(group.name.trim())) {
+        throw new ValueError(`Invalid Linux group name: ${group.name}`);
+      }
+      if (["sudo", "wheel"].includes(group.name.trim())) {
+        throw new ValueError(`The built-in admin group '${group.name}' cannot be redefined.`);
+      }
+      group.name = group.name.trim();
+    }
+
     // Validate members exist
     const declaredUsers = new Set(userGroupCfg.users.map(u => u.username));
     for (const g of userGroupCfg.groups) {
       for (const m of g.members ?? []) {
-        if (!declaredUsers.has(m)) throw new ValueError(`Group '${g.name}' references unknown user '${m}'`);
+        if (!declaredUsers.has(m.trim())) throw new ValueError(`Group '${g.name}' references unknown user '${m}'`);
       }
     }
 
@@ -1026,8 +1158,9 @@ export class EasySetupConfigurator {
     const groupsByUser = new Map<string, Set<string>>();
     for (const g of userGroupCfg.groups) {
       for (const m of g.members ?? []) {
-        if (!groupsByUser.has(m)) groupsByUser.set(m, new Set());
-        groupsByUser.get(m)!.add(g.name);
+        const username = m.trim();
+        if (!groupsByUser.has(username)) groupsByUser.set(username, new Set());
+        groupsByUser.get(username)!.add(g.name);
       }
     }
 
@@ -1038,26 +1171,31 @@ export class EasySetupConfigurator {
       // First, try to get
       const got = await server.getUserByLogin(u.username, false);
       let userObj: LocalUser;
+      let createdNewUser = false;
 
       if (got.isOk()) {
         userObj = got.value;
       } else if (this.isNotFoundErr(got.error)) {
-        // Then, try to add (but DO NOT unwrap)
         const added = await server.addUser({ login: u.username });
 
         if (added.isOk()) {
-          userObj = added.value; // addUser returned the LocalUser directly
+          userObj = added.value;
+          createdNewUser = true;
         } else if (this.isNotFoundErr(added.error)) {
-          // addUser likely created the user but its internal getUserByLogin raced; retry fetch
           userObj = await this.retryGetUser(u.username, 20, 200);
+          createdNewUser = true;
         } else {
-          throw added.error; // real failure (ProcessError etc.)
+          throw added.error;
         }
       } else {
-        throw got.error; // non-ValueError (e.g., transport)
+        throw got.error;
       }
 
-      if (u.password) {
+      if (userObj.uid < 1000 || userObj.uid === 65534) {
+        throw new ValueError(`Refusing to configure system account '${u.username}' (uid ${userObj.uid}).`);
+      }
+
+      if (createdNewUser && u.password) {
         await unwrap(server.changePassword(userObj, u.password));
       }
 
@@ -1075,15 +1213,14 @@ export class EasySetupConfigurator {
 
     // SSH keys 
     for (const u of userGroupCfg.users) {
-      if (!u.sshKey || !/^(ssh-(rsa|ed25519)|ecdsa)-/.test(u.sshKey)) continue;
-      const sshDir = `/home/${u.username}/.ssh`;
-      const authFile = `${sshDir}/authorized_keys`;
-      await server.execute(new Command(["mkdir", "-p", sshDir], this.commandOptions));
-      await server.execute(new Command(["chmod", "700", sshDir], this.commandOptions));
-      await server.execute(new Command(["touch", authFile], this.commandOptions));
-      await server.execute(new Command(["bash", "-c", `printf '%s\n' '${u.sshKey.replace(/'/g, "'\\''")}' >> '${authFile}'`], this.commandOptions));
-      await server.execute(new Command(["chmod", "600", authFile], this.commandOptions));
-      await server.execute(new Command(["chown", "-R", `${u.username}:${u.username}`, sshDir], this.commandOptions));
+      if (!u.sshKey?.trim()) continue;
+      await unwrap(server.execute(
+        new Command(
+          ["/usr/bin/python3", "-I", "-c", INSTALL_SSH_KEY_SCRIPT, u.username, u.sshKey.trim()],
+          this.commandOptions
+        ),
+        true
+      ));
     }
   }
 
@@ -1106,30 +1243,6 @@ export class EasySetupConfigurator {
       );
     }
 
-    await this.clearAllSchedulerTasks();
-  }
-
-  private async clearAllSchedulerTasks() {
-    const taskTemplates = [
-      new ZFSReplicationTaskTemplate(),
-      new AutomatedSnapshotTaskTemplate(),
-      new ScrubTaskTemplate(),
-    ];
-    const scheduler = new Scheduler(taskTemplates, []);
-    await scheduler.loadTaskInstances();
-
-    if (scheduler.taskInstances.length === 0) return;
-
-    const result = await scheduler.batchDeleteTasks(scheduler.taskInstances);
-
-    if (result.deleted.length > 0) {
-      console.log(`Cleared ${result.deleted.length} scheduler tasks: ${result.deleted.join(', ')}`);
-    }
-    if (result.errors.length > 0) {
-      for (const err of result.errors) {
-        console.error(`Failed to unregister task ${err.task}: ${err.error}`);
-      }
-    }
   }
 
   private withSmbusersSemantics(share: SambaShareConfig): SambaShareConfig {
@@ -1185,27 +1298,29 @@ export class EasySetupConfigurator {
 
     await this.ensureSambaRuntimeDirs();
 
-    // Verify critical services are active
     for (const svc of criticalServices) {
+      let status = "";
       try {
-        // `is-active` exits non-zero for inactive/failed units, so don't treat that as a throw
         const result = await unwrap(
           server.execute(new Command(["systemctl", "is-active", svc], this.commandOptions), false)
         );
-        const status = new TextDecoder().decode(result.stdout).trim();
-        if (status !== "active") {
-          console.error(`[EasySetup] Service ${svc} is not active (status: ${status}), attempting restart...`);
-          await unwrap(server.execute(this.enableNowCommand(svc)));
-        }
+        status = decode(result.stdout).trim();
       } catch (err) {
-        console.error(`[EasySetup] Service ${svc} verification failed:`, err);
-        // Attempt recovery
-        try {
-          await unwrap(server.execute(this.enableNowCommand(svc)));
-          console.log(`[EasySetup] Service ${svc} recovered after restart.`);
-        } catch (restartErr) {
-          console.error(`[EasySetup] Service ${svc} could not be recovered:`, restartErr);
-        }
+        console.warn(`[EasySetup] Could not inspect service ${svc}; attempting recovery:`, err);
+      }
+
+      if (status === "active") continue;
+      try {
+        await unwrap(server.execute(this.enableNowCommand(svc)));
+      } catch (err) {
+        throw new Error(`Required service ${svc} could not be started: ${String(err)}`);
+      }
+      const restarted = await unwrap(
+        server.execute(new Command(["systemctl", "is-active", svc], this.commandOptions), false)
+      );
+      status = decode(restarted.stdout).trim();
+      if (status !== "active") {
+        throw new Error(`Required service ${svc} is still not active after restart (status: ${status || "unknown"}).`);
       }
     }
 
@@ -1215,6 +1330,20 @@ export class EasySetupConfigurator {
       if (!await this.poolExists(poolName)) {
         console.error(`[EasySetup] ZFS pool '${poolName}' is not imported after setup!`);
         throw new Error(`ZFS pool '${poolName}' failed to import after creation.`);
+      }
+    }
+
+    for (let index = 0; index < (config.sambaConfig?.shares ?? []).length; index++) {
+      const share = config.sambaConfig!.shares[index];
+      if (!share) continue;
+      const name = index === 0 ? config.folderName! : share.name || `share${index}`;
+      const path = index === 0 ? `/${config.zfsConfigs![0]!.pool.name}/${config.folderName!}`
+        : share.path || `/${config.zfsConfigs![0]!.pool.name}/${name}`;
+      const result = await unwrap(
+        server.execute(new Command(["test", "-d", path], this.commandOptions), false)
+      );
+      if (!result.succeeded()) {
+        throw new Error(`Configured Samba directory is missing: ${path}`);
       }
     }
 
@@ -1228,14 +1357,14 @@ export class EasySetupConfigurator {
    */
   private async ensureSambaRuntimeDirs() {
     const script = [
+      `set -euo pipefail`,
       `for f in /usr/lib/tmpfiles.d/samba.conf /etc/tmpfiles.d/samba.conf; do`,
-      `  [ -f "$f" ] && systemd-tmpfiles --create "$f" >/dev/null 2>&1`,
+      `  if [ -f "$f" ]; then systemd-tmpfiles --create "$f"; fi`,
       `done`,
       `mkdir -p /run/samba/ncalrpc /run/samba/msg.lock /run/samba/private`,
       `chmod 755 /run/samba /run/samba/ncalrpc`,
       `chmod 700 /run/samba/msg.lock /run/samba/private`,
-      `command -v restorecon >/dev/null 2>&1 && restorecon -R /run/samba >/dev/null 2>&1`,
-      `exit 0`,
+      `if command -v restorecon >/dev/null 2>&1; then restorecon -R /run/samba; fi`,
     ].join("\n");
 
     await server.execute(new Command(["bash", "-c", script], this.commandOptions), true);
@@ -1272,28 +1401,6 @@ export class EasySetupConfigurator {
     }
   }
 
-  /**
-   * Strip the distro's stock auto-shares from /etc/samba/smb.conf. `[homes]`
-   * surfaces as a share named after the logged-in user, which users mistake for
-   * the share the wizard created.
-   */
-  private async removeStockSambaSections() {
-    const script = [
-      `conf=/etc/samba/smb.conf`,
-      `[ -f "$conf" ] || exit 0`,
-      `awk '`,
-      `  /^[[:space:]]*\\[/ {`,
-      `    s = $0`,
-      `    gsub(/[[:space:]]/, "", s)`,
-      `    drop = (s == "[homes]" || s == "[printers]" || s == "[print$]")`,
-      `  }`,
-      `  !drop`,
-      `' "$conf" > "$conf.45d.tmp" && mv "$conf.45d.tmp" "$conf"`,
-    ].join("\n");
-
-    await server.execute(new Command(["bash", "-c", script], this.commandOptions), true);
-  }
-
   private async applySambaConfig(config: EasySetupConfig) {
     if (!config.smbUser) throw new ValueError("config.smbUser is undefined!");
     if (!config.smbPass) throw new ValueError("config.smbPass is undefined!");
@@ -1315,15 +1422,15 @@ export class EasySetupConfigurator {
         )
     );
 
-    await this.removeStockSambaSections();
-
     // Apply shares
     const shares = config.sambaConfig.shares ?? [];
+    const existingShares = await unwrap(this.sambaManager.getShares());
+    const poolName = config.zfsConfigs![0]!.pool.name;
     for (let i = 0; i < shares.length; i++) {
       const raw = shares[i];
       if (!raw) continue; // narrow: from (SambaShareConfig | undefined) to SambaShareConfig
 
-      const primaryPath = `/${config.zfsConfigs![0]!.pool.name}/${config.folderName!}`;
+      const primaryPath = `/${poolName}/${config.folderName!}`;
 
       // Build a concrete share object: primary share uses folderName/pool path;
       // additional shares must have their own path pre-set or get a derived default.
@@ -1333,27 +1440,30 @@ export class EasySetupConfigurator {
           ? { name: config.folderName, path: primaryPath, readOnly: false }
           : {
               name: raw.name || `share${i}`,
-              path: raw.path || `/${config.zfsConfigs![0]!.pool.name}/${raw.name || `share${i}`}`,
+              path: raw.path || `/${poolName}/${raw.name || `share${i}`}`,
             }),
       };
 
       // enforce group semantics via advancedOptions
       share = this.withSmbusersSemantics(share);
+      if (!isSharePathWithinPool(poolName, share.path)) {
+        throw new ValueError(`Samba share path must stay inside /${poolName}: ${share.path}`);
+      }
 
-      // `net conf addshare` and the chown/chmod below both require the directory to exist.
-      // Shares pointing at a subfolder of a dataset have no directory until now.
-      await unwrap(
-        server.execute(new Command(["mkdir", "-p", share.path], this.commandOptions), true)
+      await this.ensureShareDirectory(poolName, share.path);
+      const matchingShare = existingShares.find(
+        (existing) => existing.name.toLowerCase() === share.name.toLowerCase()
       );
-
-      await unwrap(this.sambaManager.addShare(share));
-
-      // filesystem ownership: group-owned by smbusers (not a specific user)
-      await this.setGroupOwnedTree(share.path, "smbusers");
+      if (matchingShare && matchingShare.name !== share.name) {
+        throw new ValueError(`A Samba share named '${matchingShare.name}' conflicts with '${share.name}'.`);
+      }
+      if (matchingShare) {
+        await unwrap(this.sambaManager.editShare(share));
+      } else {
+        await unwrap(this.sambaManager.addShare(share));
+      }
     }
 
-    // stopServicesUsingPool() took the broadcaster down, so it has to come back even
-    // when Samba refuses to start; otherwise the server vanishes from the client app.
     try {
       await this.restartSambaServices();
     } finally {

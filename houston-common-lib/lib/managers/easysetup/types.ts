@@ -11,7 +11,7 @@ export type EasySetupConfig = {
   folderName?: string
   serverConfig?: ServerInfoConfig;
   usersAndGroups?: UsersAndGroupsConfig;
-  /** If true, skip destruction of existing ZFS pools and Samba shares (step 3) */
+  /** @deprecated Setup preserves existing pools and shares regardless of this legacy field. */
   skipClearExisting?: boolean;
   /** If true, erase every configured drive before creating pools */
   wipeDrives?: boolean;

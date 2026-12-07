@@ -120,6 +120,9 @@ export class Scheduler implements SchedulerType {
                 } else if (task.template == 'CustomTask') {
                     newTaskTemplate.value = new CustomTaskTemplate;
                 }
+                if (!newTaskTemplate.value) {
+                    throw new ValueError(`Unknown scheduler task template: ${task.template}`);
+                }
 
                 const parameters = task.parameters;
                 // console.log("SCHEDULER - Parameters before parsing:", parameters);
@@ -147,7 +150,7 @@ export class Scheduler implements SchedulerType {
 
         } catch (err: unknown) {
             console.error(errorString(err));
-            return;
+            throw err;
         }
     }
 

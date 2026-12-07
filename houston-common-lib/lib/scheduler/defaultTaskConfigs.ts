@@ -50,6 +50,20 @@ export const SNAPSHOT_POLICIES: Record<SnapshotPolicyName, SnapshotPolicy> = {
 
 export const DEFAULT_SNAPSHOT_POLICY: SnapshotPolicyName = 'standard';
 
+export function scopeDefaultTaskNames<T extends { name: string }>(tasks: T[], poolName: string): T[] {
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9_.:-]*$/.test(poolName) || poolName.includes("..")) {
+        throw new Error(`Invalid ZFS pool name for setup task scope: ${poolName}`);
+    }
+
+    let hash = 2166136261;
+    for (let i = 0; i < poolName.length; i++) {
+        hash = Math.imul(hash ^ poolName.charCodeAt(i), 16777619) >>> 0;
+    }
+    const slug = poolName.toLowerCase().replace(/[^a-z0-9_-]/g, "_").slice(0, 20);
+    const scope = `EasySetup_${slug}_${hash.toString(36)}`;
+    return tasks.map((task) => ({ ...task, name: `${scope}_${task.name}` }));
+}
+
 export function resolveSnapshotPolicy(policy?: SnapshotPolicyName | SnapshotPolicy): SnapshotPolicy {
     if (!policy) return SNAPSHOT_POLICIES[DEFAULT_SNAPSHOT_POLICY];
     if (typeof policy === 'string') {

@@ -27,7 +27,7 @@ import {
   ref,
   watch,
 } from "vue";
-import { Server, unwrap, type DriveSlot } from "@45drives/houston-common-lib";
+import { Server, type DriveSlot } from "@45drives/houston-common-lib";
 
 import { useDarkModeState } from "@/composables";
 
@@ -108,7 +108,14 @@ const serverView = Promise.all([
   props.server.getServerModel(),
 ]).then(async ([svMod, assetsMod, serverModelPromise]) => {
   const [{ ServerView }, { supportsChassisModel }] = [svMod, assetsMod];
-  const modelNumber = await unwrap(serverModelPromise);
+  // Without a readable server_info.json the model is unknown; show the generic view instead of hanging.
+  const modelNumber = await serverModelPromise.match(
+    (model) => model,
+    (err) => {
+      console.warn("[DiskCanvas] Could not read server model, using generic view:", err);
+      return "";
+    }
+  );
   detectedServerModel.value = modelNumber;
 
   const watchHandles: WatchHandle[] = [];
@@ -146,7 +153,7 @@ const serverView = Promise.all([
       const { FallbackServerView } = await import("./ServerView/FallbackServerView");
       const fb = new FallbackServerView();
       fb.setBanner?.(
-        `3D model not found for ${modelNumber} (coming soon). Rendering generic view for now.`
+        `3D model not found for ${modelNumber || "this server"} (coming soon). Rendering generic view for now.`
       );
       view = fb;
       usedFallback = true;
@@ -156,7 +163,7 @@ const serverView = Promise.all([
     const { FallbackServerView } = await import("./ServerView/FallbackServerView");
     const fb = new FallbackServerView();
     fb.setBanner?.(
-      `3D model not found for ${modelNumber} (coming soon). Rendering generic view for now.`
+      `3D model not found for ${modelNumber || "this server"} (coming soon). Rendering generic view for now.`
     );
     view = fb;
     usedFallback = true;

@@ -415,16 +415,28 @@ def apply_main_config(ssh_fd, sshd):
         raise RuntimeError("sshd_config already disables root login, but a Match block or other setting re-enables it.")
     try:
         write_new(ssh_fd, BACKUP_NAME, original, 0o600)
+        created_backup = True
     except FileExistsError:
-        pass
-    replace_atomically(ssh_fd, CONFIG_NAME, updated, info)
+        created_backup = False
+
+    def roll_back():
+        replace_atomically(ssh_fd, CONFIG_NAME, original, info)
+        if created_backup:
+            os.unlink(BACKUP_NAME, dir_fd=ssh_fd)
+
+    try:
+        replace_atomically(ssh_fd, CONFIG_NAME, updated, info)
+    except Exception:
+        if created_backup:
+            os.unlink(BACKUP_NAME, dir_fd=ssh_fd)
+        raise
     try:
         disabled = check_config(sshd)
     except Exception:
-        replace_atomically(ssh_fd, CONFIG_NAME, original, info)
+        roll_back()
         raise
     if not disabled:
-        replace_atomically(ssh_fd, CONFIG_NAME, original, info)
+        roll_back()
         raise RuntimeError("Root SSH login is still permitted after editing sshd_config (check Match blocks); the change was rolled back.")
 
 

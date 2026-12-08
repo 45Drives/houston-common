@@ -30,7 +30,7 @@ import {
   scopeDefaultTaskNames,
 } from "@/scheduler";
 import { resolveVDevDevicePath } from "../zfs/devicePath";
-import { isSafePoolName, isSharePathWithinPool } from "./safePaths";
+import { isSafePoolName, isSharePathWithinPool, resolveAdminLogin } from "./safePaths";
 
 // List of required Samba ports
 const sambaPorts = [
@@ -223,7 +223,8 @@ if [ -n "$guard" ] || [ -n "$pool_guard" ]; then
 fi
 
 # Clear detected signatures and partition-table metadata; any failure aborts setup.
-devices=$(lsblk -nrpo NAME -- "$canonical")
+# Erase partitions first; wiping the parent GPT removes their device nodes.
+devices=$(lsblk -nrpo NAME -- "$canonical" | tac)
 for dev in $devices; do
   [ -b "$dev" ] || { echo "REFUSED: discovered non-block device $dev" >&2; exit 3; }
   wipefs -a -f -- "$dev"
@@ -537,7 +538,7 @@ export class EasySetupConfigurator {
 
     const accountNamePattern = /^[a-z_][a-z0-9_-]{0,31}$/;
     const publicKeyPattern = /^(ssh-rsa|ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)\s+[A-Za-z0-9+/]+={0,2}(?:\s+.*)?$/;
-    const adminLogin = config.serverConfig?.adminUser.trim();
+    const adminLogin = resolveAdminLogin(config.serverConfig?.adminUser, config.smbUser);
     const users = config.usersAndGroups?.users ?? [];
     const usernames = new Set<string>();
     for (const user of users) {
@@ -620,6 +621,8 @@ export class EasySetupConfigurator {
       // Fail before the first destructive step if the OS lives on a selected drive.
       this.validateStorageConfiguration(config);
       await this.assertNoSystemDisks(config, "pre-flight");
+      const distro = await this.getLinuxDistro();
+      await this.checkFirewallPrerequisites(distro);
 
       await this.checkRootDirectoryOwnership();
 
@@ -651,7 +654,7 @@ export class EasySetupConfigurator {
       await this.applySambaConfig(config);
 
       report("Opening Samba Port...");
-      await this.applyOpenSambaPorts();
+      await this.applyOpenSambaPorts(distro);
 
       report("Scheduling Snapshot tasks...");
       await this.scheduleTasks(config);
@@ -672,9 +675,10 @@ export class EasySetupConfigurator {
       // Every step has finished; only now is it safe to tell the UI setup is complete.
       progressCallback({ step: total, total, message: "Setup complete." });
 
-    } catch (error: any) {
-      console.error("Error in setupStorage:", error);
-      progressCallback({ message: `Error: ${error.message}`, step: -1, total: -1 });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error("Error in setupStorage:", message);
+      progressCallback({ message: `Error: ${message}`, step: -1, total: -1 });
     } finally {
       await flushConsoleFileLogger();
     }
@@ -730,11 +734,19 @@ export class EasySetupConfigurator {
     return "unknown";
   }
 
-  // Apply firewall rules
-  private async applyOpenSambaPorts() {
-    const distro = await this.getLinuxDistro();
-    // console.log(`Detected distro: ${distro}`);
+  private async checkFirewallPrerequisites(distro: "rocky" | "ubuntu" | "unknown") {
+    if (distro === "unknown") return;
+    const rocky = distro === "rocky";
+    const command = rocky ? ["firewall-cmd", "--state"] : ["ufw", "status"];
+    const result = await server.execute(new Command(command, this.commandOptions), true);
+    if (result.isErr()) {
+      const remedy = rocky ? "Install and start firewalld" : "Install UFW and verify that ufw status works";
+      throw new Error(`${remedy} before running setup. ${result.error.message}`);
+    }
+  }
 
+  // Apply firewall rules
+  private async applyOpenSambaPorts(distro: "rocky" | "ubuntu" | "unknown") {
     if (distro === "rocky") {
       try {
         for (const { port, protocol } of sambaPorts) {
@@ -1067,7 +1079,6 @@ export class EasySetupConfigurator {
       chpasswdProc.write(`root:${serverCfg.newRootPass}\n`, false);
       await unwrap(chpasswdProc.wait(true));
     }
-
   }
 
   private async ensureGroupsExist(groups: string[]) {

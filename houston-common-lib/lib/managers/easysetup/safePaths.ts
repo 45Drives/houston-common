@@ -11,3 +11,8 @@ export function isSharePathWithinPool(poolName: string, path: string): boolean {
   }
   return !path.split("/").slice(1).some((component) => component === "." || component === ".." || component === "");
 }
+
+// The simple wizard never sets serverConfig.adminUser; its Samba account is the admin.
+export function resolveAdminLogin(adminUser: string | undefined, smbUser: string | undefined): string {
+  return (adminUser || smbUser || "").trim();
+}

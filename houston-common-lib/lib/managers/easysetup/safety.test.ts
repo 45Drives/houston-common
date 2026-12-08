@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isSharePathWithinPool } from "./safePaths";
+import { isSharePathWithinPool, resolveAdminLogin } from "./safePaths";
 import { resolveVDevDevicePath } from "../zfs/devicePath";
 import { scopeDefaultTaskNames } from "../../scheduler/defaultTaskConfigs";
 
@@ -28,5 +28,12 @@ describe("Easy Setup safety helpers", () => {
     expect(second[0]?.name).not.toBe(first[0]?.name);
     expect(first[0]?.template).toBe("ScrubTask");
     expect(tasks[0]?.name).toBe("WeeklyScrub");
+  });
+
+  it("resolves the admin login when the simple wizard omits serverConfig.adminUser", () => {
+    expect(resolveAdminLogin(undefined, " smbqa ")).toBe("smbqa");
+    expect(resolveAdminLogin("", "smbqa")).toBe("smbqa");
+    expect(resolveAdminLogin(" admin2 ", "smbqa")).toBe("admin2");
+    expect(resolveAdminLogin(undefined, undefined)).toBe("");
   });
 });

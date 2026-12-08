@@ -453,8 +453,8 @@ export class Server {
       );
   }
 
-  getGroupByName(groupName: string): ResultAsync<LocalGroup, ProcessError | ValueError> {
-    return this.getLocalGroups()
+  getGroupByName(groupName: string, cache: boolean = true): ResultAsync<LocalGroup, ProcessError | ValueError> {
+    return this.getLocalGroups(cache)
       .map((localGroups) => localGroups.filter((group) => group.name === groupName))
       .andThen((groupMatches) =>
         groupMatches.length === 0
@@ -500,7 +500,7 @@ export class Server {
 
   createGroup(group: string): ResultAsync<LocalGroup, ProcessError> {
     return this.execute(new Command(["groupadd", group], { superuser: "try" }), true).andThen(() =>
-      this.getGroupByName(group)
+      this.getGroupByName(group, false)
     );
   }
 

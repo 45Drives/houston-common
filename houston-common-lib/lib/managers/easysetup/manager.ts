@@ -31,6 +31,30 @@ import {
 } from "@/scheduler";
 import { resolveVDevDevicePath } from "../zfs/devicePath";
 import { isSafePoolName, isSharePathWithinPool, resolveAdminLogin } from "./safePaths";
+import {
+  findShareNameConflicts,
+  isPathWithinMountpoints,
+  isResetRequested,
+  taskReferencesPools,
+  type ResetPlan,
+} from "./resetPlan";
+
+type SchedulerTask = Scheduler["taskInstances"][number];
+
+/** A reset plan plus the live objects needed to carry it out. */
+type ResetExecution = {
+  plan: ResetPlan;
+  shares: SambaShareConfig[];
+  tasks: SchedulerTask[];
+};
+
+/** Run as `python3 -I -c <script> <path...>`; prints each path that does not exist. */
+const MISSING_PATHS_SCRIPT = `
+import os, sys
+for p in sys.argv[1:]:
+    if not os.path.lexists(p):
+        print(p)
+`;
 
 // List of required Samba ports
 const sambaPorts = [
@@ -132,7 +156,9 @@ system_disks() {
   fi
 }
 
-pool_disks() {
+# Imported pools' backing disks as "<disk><TAB><pool>". Pools named in the
+# space-separated RESET_POOLS are skipped: an opt-in reset is about to destroy them.
+pool_members() {
   pools=$(zpool list -H -o name 2>&1) || {
     case "$pools" in
       *"no pools available"*) return 0 ;;
@@ -141,23 +167,48 @@ pool_disks() {
   }
   case "$pools" in *"no pools available"*) return 0 ;; esac
   for pool in $pools; do
+    case " \${RESET_POOLS:-} " in *" $pool "*) continue ;; esac
     vdevs=$(zpool list -vHPL "$pool") || { echo "Cannot inspect imported pool $pool" >&2; return 1; }
     leaves=$(printf '%s\\n' "$vdevs" | awk '$1 ~ /^\\/dev\\//{print $1}')
     for leaf in $leaves; do
       disks=$(holders "$leaf") || { echo "Cannot resolve pool vdev $leaf" >&2; return 1; }
       [ -n "$disks" ] || { echo "No backing disk found for pool vdev $leaf" >&2; return 1; }
-      for d in $disks; do printf '%s\\t%s\\n' "$d" "belongs to imported ZFS pool '$pool'"; done
+      for d in $disks; do printf '%s\\t%s\\n' "$d" "$pool"; done
     done
   done
+}
+
+pool_disks() {
+  members=$(pool_members) || return 1
+  printf '%s\\n' "$members" | awk -F'\\t' 'NF==2{printf "%s\\tbelongs to imported ZFS pool '"'"'%s'"'"'\\n", $1, $2}'
 }
 `;
 
 /**
- * Run as \`bash -c <script> disk-guard <devicePath...>\`.
+ * Run as \`bash -c <script> reset-scan <devicePath...>\`.
+ * Prints the name of every imported pool that uses one of the given drives, one per line.
+ */
+const resetPoolScanScript = `
+${systemDiskProbe}
+RESET_POOLS=""
+members="$(pool_members)"
+for arg in "$@"; do
+  dev=$(canon "$arg") || continue
+  for selected_disk in $(holders "$dev"); do
+    printf '%s\\n' "$members" | awk -F'\\t' -v d="$selected_disk" '$1==d{print $2}'
+  done
+done | sort -u
+`;
+
+/**
+ * Run as \`bash -c <script> disk-guard <resetPools> <devicePath...>\`, where resetPools is a
+ * space-separated list of pools an opt-in reset will destroy (empty string for none).
  * Prints one \`<severity><TAB><path><TAB><reason>\` line per problem drive and nothing for clean ones.
  */
 const systemDiskGuardScript = `
 ${systemDiskProbe}
+RESET_POOLS="$1"
+shift
 protected="$(system_disks)"
 pool_protected="$(pool_disks)"
 protected="$protected
@@ -620,7 +671,9 @@ export class EasySetupConfigurator {
 
       // Fail before the first destructive step if the OS lives on a selected drive.
       this.validateStorageConfiguration(config);
-      await this.assertNoSystemDisks(config, "pre-flight");
+      const reset = isResetRequested(config) ? await this.buildResetPlan(config) : undefined;
+      await this.assertNoSystemDisks(config, "pre-flight", reset?.plan.pools ?? []);
+      await this.assertNoShareNameConflicts(config, reset?.plan.shares.map((share) => share.name) ?? []);
       const distro = await this.getLinuxDistro();
       await this.checkFirewallPrerequisites(distro);
 
@@ -629,12 +682,17 @@ export class EasySetupConfigurator {
       report("Configuring SSH Security and Root Access...");
       await this.applyServerConfig(config);
 
-      report("Preserving existing pools, shares, and scheduled tasks...");
+      if (reset) {
+        report("Removing existing pools, shares, and scheduled tasks on the selected drives...");
+        await this.executeReset(reset, distro);
+      } else {
+        report("Preserving existing pools, shares, and scheduled tasks...");
+      }
 
       if (config.wipeDrives) {
         report(
           config.wipeMode === "full"
-            ? "Erasing every block on the selected drives (this can take hours)..."
+            ? "Erasing the selected drives (this can take hours)..."
             : "Erasing partition tables and signatures on the selected drives..."
         );
         await this.wipeConfiguredDrives(config);
@@ -939,6 +997,175 @@ export class EasySetupConfigurator {
   }
 
   /**
+   * Read-only preview of what an opt-in reset would remove, so the review page can show
+   * the exact pools, shares and tasks the user is confirming.
+   */
+  async previewReset(config: EasySetupConfig): Promise<ResetPlan> {
+    await this.ensureAdminSession();
+    return (await this.buildResetPlan(config)).plan;
+  }
+
+  private async buildResetPlan(config: EasySetupConfig): Promise<ResetExecution> {
+    const diskPaths = this.collectConfiguredDiskPaths(config);
+    const scan = await unwrap(
+      server.execute(
+        new Command(["bash", "-c", resetPoolScanScript, "reset-scan", ...diskPaths], this.commandOptions),
+        true
+      )
+    );
+    const pools = decode(scan.stdout).split("\n").map((line) => line.trim()).filter(Boolean);
+    for (const pool of pools) {
+      if (!isSafePoolName(pool)) throw new Error(`The reset scan returned an unexpected pool name: ${pool}`);
+    }
+
+    const mountpoints: string[] = [];
+    for (const pool of pools) {
+      const proc = await unwrap(
+        server.execute(new Command(["zfs", "list", "-H", "-o", "mountpoint", "-r", pool], this.commandOptions), true)
+      );
+      for (const line of decode(proc.stdout).split("\n")) {
+        if (line.trim().startsWith("/")) mountpoints.push(line.trim());
+      }
+    }
+
+    const existingShares = await unwrap(this.sambaManager.getShares());
+    const missingPaths = await this.findMissingPaths(existingShares.map((share) => share.path));
+    const shares: SambaShareConfig[] = [];
+    const planShares: ResetPlan["shares"] = [];
+    for (const share of existingShares) {
+      const reason = isPathWithinMountpoints(share.path, mountpoints)
+        ? "in-pool"
+        : missingPaths.has(share.path) ? "orphaned" : undefined;
+      if (!reason) continue;
+      shares.push(share);
+      planShares.push({ name: share.name, path: share.path, reason });
+    }
+
+    let tasks: SchedulerTask[] = [];
+    if (pools.length > 0) {
+      const scheduler = new Scheduler([], []);
+      await scheduler.loadTaskInstances();
+      tasks = scheduler.taskInstances.filter((task) =>
+        taskReferencesPools(task.parameters.asEnvKeyValues(), pools, mountpoints)
+      );
+    }
+
+    return {
+      plan: {
+        pools,
+        shares: planShares,
+        tasks: tasks.map((task) => ({ name: task.name, template: task.template.name })),
+      },
+      shares,
+      tasks,
+    };
+  }
+
+  /** Paths that definitely do not exist. A failed probe reports nothing, so nothing is treated as orphaned. */
+  private async findMissingPaths(paths: string[]): Promise<Set<string>> {
+    const candidates = paths.filter((path) => path.startsWith("/"));
+    if (candidates.length === 0) return new Set();
+    const result = await server.execute(
+      new Command(["/usr/bin/python3", "-I", "-c", MISSING_PATHS_SCRIPT, ...candidates], this.commandOptions),
+      true
+    );
+    if (result.isErr()) {
+      console.warn("[EasySetup] Could not check share paths; no shares will be treated as orphaned:", result.error);
+      return new Set();
+    }
+    return new Set(decode(result.value.stdout).split("\n").filter(Boolean));
+  }
+
+  /** Tasks first so nothing snapshots or replicates mid-destroy, then shares, then pools. */
+  private async executeReset(reset: ResetExecution, distro: "rocky" | "ubuntu" | "unknown") {
+    const { plan } = reset;
+    console.log(
+      `[EasySetup] Reset: pools=[${plan.pools.join(", ")}] ` +
+        `shares=[${plan.shares.map((share) => share.name).join(", ")}] ` +
+        `tasks=[${plan.tasks.map((task) => task.name).join(", ")}]`
+    );
+
+    if (reset.tasks.length > 0) {
+      const result = await new Scheduler([], []).batchDeleteTasks(reset.tasks);
+      if (result.errors.length > 0) {
+        throw new Error(
+          `Could not remove scheduled tasks for the pools being reset: ` +
+            result.errors.map((error) => `${error.task} (${error.error})`).join("; ")
+        );
+      }
+    }
+
+    for (const share of reset.shares) {
+      await this.sambaManager.closeSambaShare(share.name);
+      await unwrap(this.sambaManager.removeShare(share));
+    }
+
+    if (plan.pools.length === 0) return;
+
+    // Samba and the broadcaster hold files open on the pool; applySambaConfig restarts both.
+    const sambaServices = distro === "ubuntu" ? ["smbd", "nmbd"] : ["smb", "nmb"];
+    for (const svc of ["houston-broadcaster", ...sambaServices]) {
+      await server.execute(new Command(["systemctl", "stop", svc], this.commandOptions), true);
+    }
+
+    try {
+      for (const pool of plan.pools) {
+        let lastError: unknown;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          try {
+            await this.zfsManager.destroyPool(pool, { force: true });
+            lastError = undefined;
+            break;
+          } catch (err) {
+            lastError = err;
+            await new Promise((resolve) => setTimeout(resolve, 2000));
+          }
+        }
+        if (lastError !== undefined) {
+          const detail = lastError instanceof Error ? lastError.message : String(lastError);
+          throw new Error(
+            `Could not destroy pool '${pool}'; it may still be in use. Close anything using it and run setup again. ${detail}`
+          );
+        }
+        // Only removes the leftover mount directory if it is empty.
+        await server.execute(new Command(["rmdir", "--", `/${pool}`], this.commandOptions), true);
+      }
+    } catch (err) {
+      try {
+        await this.restartSambaServices();
+      } finally {
+        await this.restartBroadcaster();
+      }
+      throw err;
+    }
+  }
+
+  private plannedShareNames(config: EasySetupConfig): string[] {
+    const shares = config.sambaConfig?.shares ?? [];
+    return shares.flatMap((share, index) => {
+      if (!share) return [];
+      return [index === 0 ? config.folderName! : share.name || `share${index}`];
+    });
+  }
+
+  /** Setup never overwrites an existing share; a reset may first remove the ones it lists. */
+  private async assertNoShareNameConflicts(config: EasySetupConfig, removedShareNames: string[]) {
+    const existing = await unwrap(this.sambaManager.getShares());
+    const conflicts = findShareNameConflicts(
+      this.plannedShareNames(config),
+      existing.map((share) => share.name),
+      removedShareNames
+    );
+    if (conflicts.length > 0) {
+      const plural = conflicts.length === 1 ? "share" : "shares";
+      throw new ValueError(
+        `A Samba ${plural} named ${conflicts.map((name) => `'${name}'`).join(", ")} already exists on this server, ` +
+          `and setup does not overwrite existing shares. Choose a different share name and run setup again.`
+      );
+    }
+  }
+
+  /**
    * Refuse to touch any configured drive that backs the running OS, bootloader,
    * or any imported pool.
    *
@@ -947,14 +1174,17 @@ export class EasySetupConfigurator {
    * being erased, and it is re-run immediately before `zpool create` because a
    * full wipe can leave hours between the first check and the destructive step.
    */
-  private async assertNoSystemDisks(config: EasySetupConfig, stage: string) {
+  private async assertNoSystemDisks(config: EasySetupConfig, stage: string, resetPools: string[] = []) {
     const diskPaths = this.collectConfiguredDiskPaths(config);
 
     let findings: string[];
     try {
       const proc = await unwrap(
         server.execute(
-          new Command(["bash", "-c", systemDiskGuardScript, "disk-guard", ...diskPaths], this.commandOptions),
+          new Command(
+            ["bash", "-c", systemDiskGuardScript, "disk-guard", resetPools.join(" "), ...diskPaths],
+            this.commandOptions
+          ),
           true
         )
       );
@@ -1469,10 +1699,11 @@ export class EasySetupConfigurator {
         throw new ValueError(`A Samba share named '${matchingShare.name}' conflicts with '${share.name}'.`);
       }
       if (matchingShare) {
-        await unwrap(this.sambaManager.editShare(share));
-      } else {
-        await unwrap(this.sambaManager.addShare(share));
+        throw new ValueError(
+          `A Samba share named '${matchingShare.name}' already exists; setup does not overwrite existing shares.`
+        );
       }
+      await unwrap(this.sambaManager.addShare(share));
     }
 
     try {

@@ -4,6 +4,7 @@ export * from "./samba/parser";
 export * from "./easysetup/manager";
 export * from "./easysetup/types";
 export * from "./easysetup/logConfig";
+export { isResetRequested, type ResetPlan } from "./easysetup/resetPlan";
 export * from "./zfs/types";
 export * from "./zfs/manager";
 export * from "./zfs/layout";

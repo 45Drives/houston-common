@@ -11,8 +11,18 @@ export type EasySetupConfig = {
   folderName?: string
   serverConfig?: ServerInfoConfig;
   usersAndGroups?: UsersAndGroupsConfig;
-  /** @deprecated Setup preserves existing pools and shares regardless of this legacy field. */
+  /**
+   * @deprecated Use `resetExisting`. Only an explicit `false` requests a reset;
+   * `true` or unset preserves existing pools, shares and tasks.
+   */
   skipClearExisting?: boolean;
+  /**
+   * Opt-in reset: before creating the new pool, destroy imported pools that use any
+   * selected drive, remove their Samba shares (plus shares whose folder no longer
+   * exists) and delete scheduler tasks that operate on those pools. Pools on
+   * unselected drives and OS disks are never touched.
+   */
+  resetExisting?: boolean;
   /** If true, erase every configured drive before creating pools */
   wipeDrives?: boolean;
   /**

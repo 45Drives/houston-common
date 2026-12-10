@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { ref, onMounted, defineProps, defineModel, defineExpose, computed, watch } from "vue";
 import {
-  Server,
-  ProcessError,
+  type Server,
+  type ProcessError,
   getServer,
   type Group,
   type LocalGroup,

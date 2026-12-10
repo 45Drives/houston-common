@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { ref, defineProps, watchEffect, defineEmits, defineExpose, computed, watch } from "vue";
 import {
-  Server,
-  ProcessError,
+  type Server,
+  type ProcessError,
   getServer,
   FileSystemNode,
-  Mode,
-  Ownership,
+  type Mode,
+  type Ownership,
   HoustonDriver,
 } from "@45drives/houston-common-lib";
 import { reportSuccess } from "@/components/NotificationView.vue";

@@ -39,6 +39,13 @@ export default defineConfig({
       // externalize deps that shouldn't be bundled
       // into the library
       external: ['vue', /^@45drives/],
+      onwarn(warning, warn) {
+        const file = warning.id ?? warning.loc?.file ?? '';
+        if (warning.code === 'INVALID_ANNOTATION' && /(?:^|[\\/])node_modules[\\/]/.test(file)) {
+          return;
+        }
+        warn(warning);
+      },
       output: {
         // Provide global variables to use in the UMD build
         // for externalized deps

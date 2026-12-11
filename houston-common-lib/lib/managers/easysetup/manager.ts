@@ -1127,8 +1127,9 @@ export class EasySetupConfigurator {
             `Could not destroy pool '${pool}'; it may still be in use. Close anything using it and run setup again. ${detail}`
           );
         }
-        // Only removes the leftover mount directory if it is empty.
-        await server.execute(new Command(["rmdir", "--", `/${pool}`], this.commandOptions), true);
+        // Best effort: removes the leftover mount directory only if it is empty. ZFS usually
+        // removes it already, so a non-zero exit is expected and must not be logged.
+        await server.execute(new Command(["rmdir", "--", `/${pool}`], this.commandOptions), false);
       }
     } catch (err) {
       try {

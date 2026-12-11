@@ -20,7 +20,7 @@
         "datasetOptions": {
             "compression": "lz4",
             "encryption": "off",
-            "atime": "on",
+            "atime": "off",
             "dedup": "off",
             "quota": "none",
             "readonly": "off"
